@@ -16,16 +16,43 @@ let
 
   modelDrvs = map (m: {
     inherit m;
-    drv = pkgs.fetchurl (lib.filterAttrs (n: _: n == "name" || n == "url" || n == "hash") m);
+    drv = pkgs.fetchurl {
+      inherit (m) url hash;
+      # `fetchurl` uses `name` for its store path. Strip any directory prefix
+      # so the store entry stays a clean basename.
+      name = baseNameOf m.name;
+    };
   }) cfg.models;
 
-  modelSymlinks = lib.concatMapStringsSep "\n" (
-    x:
-    lib.concatMapStringsSep "\n" (p: ''
-      mkdir -p ${lib.escapeShellArg "${cfg.dataDir}/models/${p}"}
-      ln -sn ${lib.escapeShellArg "${x.drv}"} ${lib.escapeShellArg "${cfg.dataDir}/models/${p}/${x.m.name}"}
-    '') x.m.installPaths
-  ) modelDrvs;
+  extraPathsTree = pkgs.linkFarm "comfyui-extra-paths" (
+    lib.concatMap (
+      x:
+      map (p: {
+        name = "models/${p}/${x.m.name}";
+        path = x.drv;
+      }) x.m.installPaths
+    ) modelDrvs
+  );
+
+  modelPaths = lib.unique (lib.concatMap (m: m.installPaths) cfg.models);
+
+  # Extra paths are passed to ComfyUI with --extra-model-paths-config.
+  # `is_default = true` makes ComfyUI search this tree before dataDir/models,
+  # so declarative models win over same-named manual files.
+  extraPathsConfig = pkgs.writeText "comfyui-extra-paths.yaml" (
+    builtins.toJSON {
+      "nix-models" = {
+        base_path = "${extraPathsTree}";
+        is_default = true;
+      }
+      // lib.listToAttrs (
+        map (path: {
+          name = path;
+          value = "models/${path}";
+        }) modelPaths
+      );
+    }
+  );
 in
 {
   options = {
@@ -100,7 +127,9 @@ in
               name = lib.mkOption {
                 type = lib.types.str;
                 description = ''
-                  The model file name, used as the link name in `models/<installPath>/<name>`.
+                  The model file name, relative to `models/<installPath>` in the declarative model tree.
+                  It may contain subdirectories, for example
+                  `"Comfy-Org/Qwen-Image-2.1/qwen_image_2.1_vae_bf16.safetensors"`.
                   It must be unique within the same `<installPath>`, to avoid conflicts.
                 '';
               };
@@ -115,8 +144,11 @@ in
                 type = lib.types.str;
                 example = lib.fakeHash;
                 description = ''
-                  The SRI hash of the model file. Generate it with `nix-prefetch-url <url>`,
-                  or set this to `lib.fakeHash`, build once and copy the hash from the error message.
+                  The SRI hash of the model file. Generate it with `nix store prefetch-file <url>`,
+                  or convert the output of `nix-prefetch-url <url>` with
+                  `nix hash convert --hash-algo sha256 --to sri <hash>`.
+
+                  Alternatively, set this to `lib.fakeHash`, build once and copy the hash from the error message.
                 '';
               };
               installPaths = lib.mkOption {
@@ -128,8 +160,9 @@ in
                   );
                 description = ''
                   String or list of target subdirectory names below `models/`, such as `upscale_models`, `loras`, `checkpoints`.
-                  Write bare directory names (the module assembles them into `models/<installPath>`,
-                  one symlink per install path); a single string is also accepted and upgraded to a one-element list.
+                  Write bare directory names (the module assembles them into `models/<installPath>`
+                  in the declarative model tree); a single string is also accepted and upgraded to a one-element list.
+                  The names `base_path` and `is_default` are reserved by the extra-model-paths format.
                 '';
                 example = [ "upscale_models" ];
               };
@@ -146,8 +179,11 @@ in
           } ]
         '';
         description = ''
-          ComfyUI models to fetch and symlink into `''${services.comfyui.dataDir}/models/<installPath>/<name>`.
-          Files placed manually in the `models` directory are left untouched.
+          ComfyUI models to fetch and expose through a read-only model tree.
+          The tree is passed to ComfyUI with `--extra-model-paths-config`, and declarative
+          models take precedence over files with the same name in `''${services.comfyui.dataDir}/models`.
+          Files placed manually in the `models` directory are left untouched and remain
+          available as a fallback.
         '';
       };
 
@@ -169,12 +205,22 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    services.comfyui.extraArgs = lib.mkBefore [
-      "--base-directory=${cfg.dataDir}"
-      "--database-url=sqlite:///${cfg.dataDir}/user/comfyui.db"
-      "--listen=${lib.concatStringsSep "," cfg.listen}"
-      "--port=${toString cfg.port}"
+    assertions = [
+      {
+        assertion = lib.all (path: path != "base_path" && path != "is_default") modelPaths;
+        message = "services.comfyui.models: installPaths must not use the reserved names `base_path` or `is_default`.";
+      }
     ];
+
+    services.comfyui.extraArgs = lib.mkBefore (
+      [
+        "--base-directory=${cfg.dataDir}"
+        "--database-url=sqlite:///${cfg.dataDir}/user/comfyui.db"
+        "--listen=${lib.concatStringsSep "," cfg.listen}"
+        "--port=${toString cfg.port}"
+      ]
+      ++ lib.optional (cfg.models != [ ]) "--extra-model-paths-config=${extraPathsConfig}"
+    );
 
     # owner read back from the unit, not spelled out: StateDirectory= infers it, this rule has to be told
     systemd.tmpfiles.settings = lib.mkIf (!isDefaultDataDir) {
@@ -197,16 +243,14 @@ in
           fi
         done
 
-        # Remove all symlinks pointing into /nix/store, then relink them, so that no stale ones are left behind.
+        # Remove stale symlinks from the previous implementation. Declarative
+        # models now live in the read-only tree passed via extra_model_paths.
         readarray -d "" stale < <(find "${cfg.dataDir}/models" -type l -print0)
         for link in "''${stale[@]}"; do
           if [[ "$(readlink "$link")" == ${lib.escapeShellArg builtins.storeDir}/* ]]; then
             rm "$link"
           fi
         done
-
-        # Rebuild model symlinks
-        ${modelSymlinks}
       '';
 
       serviceConfig = {
