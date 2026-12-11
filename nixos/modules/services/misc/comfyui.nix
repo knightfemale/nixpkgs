@@ -10,8 +10,17 @@ let
   # By default a StateDirectory is used; anything else needs its own directory and a hole in the unit's mount namespace.
   isDefaultDataDir = cfg.dataDir == "/var/lib/comfyui";
 
+  # Resolve custom node dependencies against the final ComfyUI Python set.
+  # This keeps e.g. torch and cudaPackages consistent with the server rather
+  # than pulling a second copy from a separate `python3Packages` instance.
   package = cfg.package.override (oldArgs: {
-    extraPackages = ps: (oldArgs.extraPackages or (_: [ ]) ps) ++ cfg.extraPackages ps;
+    extraPackages =
+      ps:
+      lib.unique (
+        (oldArgs.extraPackages or (_: [ ])) ps
+        ++ cfg.extraPackages ps
+        ++ lib.concatMap (node: (node.passthru.comfyui.pythonDeps or (_: [ ])) ps) cfg.customNodes
+      );
   });
 
   modelDrvs = map (m: {
@@ -24,34 +33,52 @@ let
     };
   }) cfg.models;
 
+  customNodeName = node: node.passthru.comfyui.installName or node.pname;
+
+  customNodeNames = map customNodeName cfg.customNodes;
+
+  # Shared tree for declarative extra paths. Models and custom node packages
+  # are exposed as subdirectories of the same read-only store tree.
   extraPathsTree = pkgs.linkFarm "comfyui-extra-paths" (
-    lib.concatMap (
+    (lib.concatMap (
       x:
       map (p: {
         name = "models/${p}/${x.m.name}";
         path = x.drv;
       }) x.m.installPaths
-    ) modelDrvs
+    ) modelDrvs)
+    ++ map (node: {
+      name = "custom_nodes/${customNodeName node}";
+      path = node;
+    }) cfg.customNodes
   );
 
   modelPaths = lib.unique (lib.concatMap (m: m.installPaths) cfg.models);
 
   # Extra paths are passed to ComfyUI with --extra-model-paths-config.
-  # `is_default = true` makes ComfyUI search this tree before dataDir/models,
-  # so declarative models win over same-named manual files.
+  # `is_default = true` makes ComfyUI search the model tree before
+  # dataDir/models, so declarative models win over same-named manual files.
   extraPathsConfig = pkgs.writeText "comfyui-extra-paths.yaml" (
-    builtins.toJSON {
-      "nix-models" = {
-        base_path = "${extraPathsTree}";
-        is_default = true;
+    builtins.toJSON (
+      lib.optionalAttrs (cfg.models != [ ]) {
+        "nix-models" = {
+          base_path = "${extraPathsTree}";
+          is_default = true;
+        }
+        // lib.listToAttrs (
+          map (path: {
+            name = path;
+            value = "models/${path}";
+          }) modelPaths
+        );
       }
-      // lib.listToAttrs (
-        map (path: {
-          name = path;
-          value = "models/${path}";
-        }) modelPaths
-      );
-    }
+      // lib.optionalAttrs (cfg.customNodes != [ ]) {
+        "nix-custom-nodes" = {
+          base_path = "${extraPathsTree}";
+          custom_nodes = "custom_nodes";
+        };
+      }
+    )
   );
 in
 {
@@ -187,6 +214,31 @@ in
         '';
       };
 
+      customNodes = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.addCheck lib.types.package (p: p.passthru.comfyui.isCustomNode or false)
+          // {
+            name = "comfyui-custom-node";
+            description = "package with passthru.comfyui.isCustomNode = true";
+          }
+        );
+        default = [ ];
+        example = lib.literalExpression ''
+          with pkgs.comfyui-custom-nodes; [ comfyui-crystools ]
+        '';
+        description = ''
+          ComfyUI custom node packages to expose through the read-only extra-paths tree.
+
+          Each package is expected to provide `passthru.comfyui.isCustomNode = true` and a source tree at its output root.
+          The optional `passthru.comfyui.installName` controls the directory name below `custom_nodes` in the
+          extra-paths tree; it defaults to the package's `pname`.
+          Python dependencies declared through `passthru.comfyui.pythonDeps` are added to ComfyUI's Python environment.
+
+          Manually installed custom nodes in `''${services.comfyui.dataDir}/custom_nodes` are left untouched.
+          The declarative `custom_nodes` path is scanned after the manual directory, so nodes with the same name loaded from it take precedence.
+        '';
+      };
+
       extraPackages = lib.mkOption {
         type = lib.types.functionTo (lib.types.listOf lib.types.package);
         default = _: [ ];
@@ -197,8 +249,8 @@ in
         description = ''
           List of packages to add to ComfyUI's Python environment.
 
-          A popular example is `python3Packages.comfyui-manager` for installing and
-          managing custom nodes from within ComfyUI.
+          A popular example is `python3Packages.comfyui-manager` for installing and managing custom nodes from within ComfyUI.
+          Add `--enable-manager` to `services.comfyui.extraArgs` to load it.
         '';
       };
     };
@@ -210,6 +262,16 @@ in
         assertion = lib.all (path: path != "base_path" && path != "is_default") modelPaths;
         message = "services.comfyui.models: installPaths must not use the reserved names `base_path` or `is_default`.";
       }
+      {
+        assertion = lib.all (
+          name: builtins.match "[A-Za-z0-9._-]+" name != null && name != "." && name != ".."
+        ) customNodeNames;
+        message = "services.comfyui.customNodes: installName must be a single path component matching [A-Za-z0-9._-]+.";
+      }
+      {
+        assertion = lib.allUnique customNodeNames;
+        message = "services.comfyui.customNodes: installName values must be unique.";
+      }
     ];
 
     services.comfyui.extraArgs = lib.mkBefore (
@@ -219,7 +281,9 @@ in
         "--listen=${lib.concatStringsSep "," cfg.listen}"
         "--port=${toString cfg.port}"
       ]
-      ++ lib.optional (cfg.models != [ ]) "--extra-model-paths-config=${extraPathsConfig}"
+      ++ lib.optional (
+        cfg.models != [ ] || cfg.customNodes != [ ]
+      ) "--extra-model-paths-config=${extraPathsConfig}"
     );
 
     # owner read back from the unit, not spelled out: StateDirectory= infers it, this rule has to be told
@@ -243,8 +307,8 @@ in
           fi
         done
 
-        # Remove stale symlinks from the previous implementation. Declarative
-        # models now live in the read-only tree passed via extra_model_paths.
+        # Remove stale symlinks from the previous model implementation.
+        # Declarative models now live in the read-only extra-paths tree.
         readarray -d "" stale < <(find "${cfg.dataDir}/models" -type l -print0)
         for link in "''${stale[@]}"; do
           if [[ "$(readlink "$link")" == ${lib.escapeShellArg builtins.storeDir}/* ]]; then
