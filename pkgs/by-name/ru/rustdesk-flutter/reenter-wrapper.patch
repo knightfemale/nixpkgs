@@ -6,7 +6,7 @@ exec check.
 diff --git a/src/platform/linux.rs b/src/platform/linux.rs
 --- a/src/platform/linux.rs
 +++ b/src/platform/linux.rs
-@@ -1415,7 +1415,9 @@ where
+@@ -1813,7 +1813,9 @@ where
          Some(id_name) => id_name,
          None => get_active_user_id_name(),
      };

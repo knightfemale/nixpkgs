@@ -3,11 +3,19 @@
   clangStdenv,
   cargo,
   copyDesktopItems,
+  coreutils,
   fetchFromGitHub,
+  findutils,
   flutter329,
   ffmpeg_7,
+  gawk,
+  getent,
+  gnugrep,
+  gnused,
   gst_all_1,
   fuse3,
+  libdrmtap,
+  libglvnd,
   libxtst,
   libaom,
   libopus,
@@ -21,12 +29,18 @@
   pam,
   makeDesktopItem,
   nix-update-script,
+  procps,
   rustPlatform,
   libayatana-appindicator,
   rustc,
   rustfmt,
+  systemd,
+  testers,
+  util-linux,
+  which,
   xdotool,
   xdg-user-dirs,
+  xdg-utils,
   pipewire,
   cargo-expand,
   yq,
@@ -116,6 +130,8 @@ flutter329.buildFlutterApplication (finalAttrs: {
     "flutter"
     "hwcodec"
     "linux-pkg-config"
+    "drm"
+    "drm-wake"
   ];
 
   nativeBuildInputs = [
@@ -166,6 +182,7 @@ flutter329.buildFlutterApplication (finalAttrs: {
 
   patches = [
     ./make-build-reproducible.patch
+    ./reenter-wrapper.patch
   ];
 
   prepareBuildRunner = ''
@@ -177,6 +194,15 @@ flutter329.buildFlutterApplication (finalAttrs: {
   '';
 
   postPatch = ''
+    # Root must load the capture library from a trusted absolute path.
+    substituteInPlace libs/scrap/src/common/drmtap_dl.rs \
+      --replace-fail '/usr/lib/rustdesk/libdrmtap.so.0' '${lib.getLib libdrmtap}/lib/libdrmtap.so.0'
+    substituteInPlace src/platform/linux.rs \
+      --replace-fail '@rustdesk-wrapper@' '${placeholder "out"}/bin/rustdesk'
+    # Match the extended_text version in the inherited lockfile.
+    substituteInPlace flutter/pubspec.yaml \
+      --replace-fail 'extended_text: 14.0.0' 'extended_text: 15.0.2'
+
     cd flutter
     if [ $cargoDepsCopy ]; then # That will be inherited to buildDartPackage and it doesn't have cargoDepsCopy
       substituteInPlace $cargoDepsCopy/*/libappindicator-sys-*/src/lib.rs \
@@ -226,10 +252,51 @@ flutter329.buildFlutterApplication (finalAttrs: {
     ":"
     "${addDriverRunpath.driverLink}/lib"
     "--prefix"
+    "LD_LIBRARY_PATH"
+    ":"
+    (lib.makeLibraryPath [ libglvnd ])
+    "--prefix"
     "PATH"
     ":"
     (lib.makeBinPath [ xdg-user-dirs ])
+    # Prefer the host's setuid wrappers on NixOS; elsewhere sudo/su are found
+    # through the inherited PATH. Store sudo/su binaries are not setuid.
+    "--prefix"
+    "PATH"
+    ":"
+    "/run/wrappers/bin:${
+      lib.makeBinPath [
+        systemd
+        procps
+        coreutils
+        findutils
+        util-linux
+        getent
+        gawk
+        gnugrep
+        gnused
+        which
+        xdg-utils
+      ]
+    }"
   ];
+
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+
+    rustLibrary="$out/app/$pname/lib/librustdesk.so"
+    test -x "$out/bin/rustdesk"
+    grep -aFq '${lib.getLib libdrmtap}/lib/libdrmtap.so.0' "$rustLibrary"
+    grep -aFq 'enable-drm-display-wake' "$rustLibrary"
+    grep -aFq "$out/bin/rustdesk" "$rustLibrary"
+    if grep -aFq '/usr/lib/rustdesk/libdrmtap.so.0' "$rustLibrary"; then
+      echo 'Unpatched DRM loader path in RustDesk' >&2
+      exit 1
+    fi
+
+    runHook postInstallCheck
+  '';
 
   desktopItems = [
     (makeDesktopItem {
@@ -269,12 +336,8 @@ flutter329.buildFlutterApplication (finalAttrs: {
 
   passthru = {
     updateScript = nix-update-script { };
-
-    libdrmtapSource = {
-      # Pinned by LIBDRMTAP_SHA_PINNED in build.py; update with RustDesk.
-      version = "0.5.8";
-      rev = "95d4d74549631aa5c39461300acfd2e106583cc9";
-      hash = "sha256-MOFUMlO8R84eI/oj9jjJZq0tuAaP9IZUeBd8gB8XQ+s=";
+    tests.version = testers.testVersion {
+      package = finalAttrs.finalPackage;
     };
   };
 

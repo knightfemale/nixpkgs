@@ -8,18 +8,19 @@
   libdrm,
   libglvnd,
   libva,
-  rustdesk-flutter,
 }:
 
 stdenv.mkDerivation (finalAttrs: {
   pname = "libdrmtap";
-  inherit (rustdesk-flutter.libdrmtapSource) version;
+  version = "0.6.1";
 
   src = fetchFromGitHub {
-    name = "${finalAttrs.pname}-${finalAttrs.version}-source";
     owner = "rustdesk-org";
     repo = "libdrmtap";
-    inherit (rustdesk-flutter.libdrmtapSource) rev hash;
+    # Pinned by LIBDRMTAP_SHA_PINNED in RustDesk's build.py.
+    # Update with RustDesk.
+    rev = "12600215d37ae66417a8dcef1e56c01ccf2933ac";
+    hash = "sha256-GIUlV15ihiZ1sler4YZCCWpWRixRPVyPzCYBFILVX5o=";
   };
 
   outputs = [
@@ -50,6 +51,9 @@ stdenv.mkDerivation (finalAttrs: {
       --replace-fail '"libEGL.so"' '"${lib.getLib libglvnd}/lib/libEGL.so"' \
       --replace-fail '"libGLESv2.so.2"' '"${lib.getLib libglvnd}/lib/libGLESv2.so.2"' \
       --replace-fail '"libGLESv2.so"' '"${lib.getLib libglvnd}/lib/libGLESv2.so"'
+
+    # The abi_symbols unit test executes this script; sandbox has no /usr/bin/env.
+    patchShebangs tools/check-abi-symbols.sh
   '';
 
   mesonFlags = [
